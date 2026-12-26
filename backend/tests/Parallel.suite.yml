@@ -1,0 +1,9 @@
+# Requests that arrive at the same moment. They go to a real web server, so nothing here runs inside a transaction.
+actor: UnitTester
+modules:
+  enabled:
+    - Asserts
+    - Yii2:
+        part: [orm]
+        transaction: false
+        cleanup: false

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ruleset name="Motorcycle rental API">
+  <rule ref="vendor/yiisoft/yii2-coding-standards/Yii2">
+    <!-- "private" already says it, so private properties don't get an underscore as well. -->
+    <exclude name="Squiz.NamingConventions.ValidVariableName.PrivateNoUnderscore"/>
+  </rule>
+  <rule ref="PSR1.Files.SideEffects">
+    <!-- Its whole job is to define constants and load Yii. -->
+    <exclude-pattern>config/bootstrap.php</exclude-pattern>
+  </rule>
+
+  <arg name="basepath" value="."/>
+  <arg name="extensions" value="php"/>
+  <arg name="parallel" value="8"/>
+
+  <file>commands</file>
+  <file>components</file>
+  <file>config</file>
+  <file>controllers</file>
+  <file>forms</file>
+  <file>models</file>
+  <file>presenters</file>
+  <file>seeds</file>
+  <file>services</file>
+  <file>tests/Api</file>
+  <file>tests/Parallel</file>
+  <file>tests/Support</file>
+  <file>tests/Unit</file>
+  <exclude-pattern>tests/Support/_generated/*</exclude-pattern>
+  <file>web</file>
+</ruleset>

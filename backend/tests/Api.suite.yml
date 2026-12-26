@@ -1,0 +1,9 @@
+# Requests to the API's URLs, checked against the JSON they return.
+actor: ApiTester
+modules:
+  enabled:
+    - Asserts
+    - Yii2
+    - REST:
+        url: /api/v1
+        depends: Yii2

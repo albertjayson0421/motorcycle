@@ -1,0 +1,19 @@
+namespace: app\tests
+support_namespace: Support
+bootstrap: _bootstrap.php
+paths:
+  tests: tests
+  output: tests/Support/output
+  data: tests/Support/data
+  support: tests/Support
+actor_suffix: Tester
+settings:
+  colors: true
+  memory_limit: 512M
+modules:
+  config:
+    Yii2:
+      configFile: config/web.php
+      entryUrl: http://localhost/index.php
+      # Otherwise the person who signed in for one request would still be there in the next.
+      recreateComponents: [user]

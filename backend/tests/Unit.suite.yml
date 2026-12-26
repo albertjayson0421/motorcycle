@@ -1,0 +1,7 @@
+# Rules, models and data, without going through HTTP.
+actor: UnitTester
+modules:
+  enabled:
+    - Asserts
+    - Yii2:
+        part: [orm]

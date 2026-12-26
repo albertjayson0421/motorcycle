@@ -1,0 +1,1191 @@
+openapi: 3.1.0
+
+info:
+  title: Motorcycle Rental API
+  version: 1.0.0
+  description: |
+    The API behind the Motorcycle Rental Management System. The frontend gets everything through it.
+
+    ## Signing in
+
+    `POST /auth/login` returns a token. Send it with every request as `Authorization: Bearer <token>`.
+    A token stops working when it expires, when its owner signs out, or when an admin deactivates the account. Sending
+    one that has stopped working gives a 401, even where no token is needed, so an app notices that the session is over.
+
+    ## Roles
+
+    | Role | What they can do |
+    |---|---|
+    | Visitor (no token) | Browse motorcycles and check dates |
+    | `client` | Book, view and cancel their own rentals |
+    | `agent` | See all rentals, book for clients, check motorcycles out and in |
+    | `admin` | Everything an agent can do, plus manage motorcycles and agents and see the dashboard |
+
+    Each operation lists who may use it under `x-roles`.
+
+    ## Dates and money
+
+    - Dates such as `2026-12-24` are days at the shop. `GET /meta` gives the shop's time zone and its current date.
+    - Times such as `2026-12-24T01:30:00Z` are in UTC.
+    - A rental from the 1st to the 5th is four days, and the motorcycle can go out again on the 5th.
+    - Bookings start today at the earliest and end at most a year from now.
+    - Money is text with two decimals, such as `"45.00"`, so nothing is lost to rounding.
+
+    ## Errors
+
+    Every error has the same shape: `{"error": {"code": "...", "message": "..."}}`. A 422 also has `fields`, with the
+    problems for each field.
+
+    A 409 means the request was valid but a rental rule forbids it:
+
+    | Code | Meaning |
+    |---|---|
+    | `motorcycle_unavailable` | The motorcycle is already taken on some of these dates |
+    | `motorcycle_not_in_service` | The motorcycle is in maintenance or retired |
+    | `motorcycle_still_out` | The motorcycle hasn't come back from its previous rental |
+    | `motorcycle_in_use` | The motorcycle can't be retired while it is out or has upcoming reservations |
+    | `price_changed` | The rental no longer costs the `expected_total` that was sent with the booking |
+    | `rental_status_conflict` | The rental's status doesn't allow this, such as checking in a motorcycle that never left |
+    | `outside_rental_dates` | Check-out is only possible from the start date until the end date |
+
+    ## What is never deleted
+
+    There are no delete operations. Motorcycles are retired and agents are deactivated, so past rentals stay complete.
+
+servers:
+  - url: http://localhost:{port}/api/v1
+    description: On your own computer
+    variables:
+      port:
+        default: '8080'
+        description: '`API_PORT` in your .env file.'
+
+tags:
+  - name: Auth
+    description: Registering, signing in and signing out
+  - name: Motorcycles
+    description: The fleet, and which motorcycles are free
+  - name: Rentals
+    description: Booking, cancelling, check-out and check-in
+  - name: Clients
+    description: For agents who book for walk-in clients
+  - name: Agents
+    description: Agent accounts, managed by admins
+  - name: Dashboard
+    description: The numbers an admin wants first
+  - name: System
+    description: Shop settings and the health check
+
+security:
+  - bearerAuth: []
+
+paths:
+  /auth/register:
+    post:
+      tags: [Auth]
+      operationId: register
+      summary: Create a client account and sign in
+      x-roles: [visitor]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterInput' }
+      responses:
+        '201':
+          description: The account was created and is signed in.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: Sign in
+      description: |
+        A wrong email and a wrong password give the same `invalid_credentials` answer. A deactivated account gives a 403
+        with `account_inactive`, but only when the password is right.
+      x-roles: [visitor]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginInput' }
+      responses:
+        '200':
+          description: Signed in.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: Sign out
+      description: Ends the token used for this request. Other devices stay signed in.
+      x-roles: [client, agent, admin]
+      responses:
+        '204': { description: Signed out. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      operationId: getMe
+      summary: Get the signed-in person
+      x-roles: [client, agent, admin]
+      responses:
+        '200':
+          description: The signed-in person.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /motorcycles:
+    get:
+      tags: [Motorcycles]
+      operationId: listMotorcycles
+      summary: Browse motorcycles
+      description: |
+        Visitors and clients see motorcycles that are in service. Agents and admins see the whole fleet, with plate numbers.
+
+        With `from` and `to`, the list only has motorcycles that are in service and free on all of those dates, each with
+        a `quote` for them.
+      x-roles: [visitor, client, agent, admin]
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - name: q
+          in: query
+          description: Part of the brand or model. Agents and admins can also search by plate number.
+          schema: { type: string }
+        - name: category
+          in: query
+          schema: { $ref: '#/components/schemas/MotorcycleCategory' }
+        - name: min_rate
+          in: query
+          description: Lowest daily rate.
+          schema: { $ref: '#/components/schemas/Money' }
+        - name: max_rate
+          in: query
+          description: Highest daily rate.
+          schema: { $ref: '#/components/schemas/Money' }
+        - name: status
+          in: query
+          description: Agents and admins only. Visitors and clients always see `in_service`.
+          schema: { $ref: '#/components/schemas/MotorcycleStatus' }
+        - name: sort
+          in: query
+          description: A minus sign means highest first.
+          schema:
+            type: string
+            enum: [brand, daily_rate, -daily_rate, -year]
+            default: brand
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: One page of motorcycles.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, _links, _meta]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Motorcycle' }
+                  _links: { $ref: '#/components/schemas/PageLinks' }
+                  _meta: { $ref: '#/components/schemas/PageMeta' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+    post:
+      tags: [Motorcycles]
+      operationId: createMotorcycle
+      summary: Add a motorcycle
+      x-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MotorcycleInput' }
+      responses:
+        '201':
+          description: The new motorcycle.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Motorcycle' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+
+  /motorcycles/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      tags: [Motorcycles]
+      operationId: getMotorcycle
+      summary: Get one motorcycle with its booked dates
+      description: |
+        With `from` and `to`, the answer has a `quote` with the price for those dates and whether they are free.
+
+        Visitors and clients get a 404 for motorcycles that are in maintenance or retired.
+      x-roles: [visitor, client, agent, admin]
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+      responses:
+        '200':
+          description: The motorcycle.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MotorcycleDetail' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+    patch:
+      tags: [Motorcycles]
+      operationId: updateMotorcycle
+      summary: Change a motorcycle, or retire it
+      description: |
+        Send only the fields that change. Set `status` to `maintenance` or `retired` to stop new bookings. Retiring is
+        refused with `motorcycle_in_use` while the motorcycle is out or has upcoming reservations.
+
+        A new `daily_rate` applies to new bookings only.
+      x-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MotorcyclePatch' }
+      responses:
+        '200':
+          description: The changed motorcycle.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Motorcycle' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+
+  /rentals:
+    get:
+      tags: [Rentals]
+      operationId: listRentals
+      summary: List rentals
+      description: Clients see their own rentals. Agents and admins see all of them.
+      x-roles: [client, agent, admin]
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/RentalStatus' }
+        - name: overdue
+          in: query
+          description: Only motorcycles that should have come back before today.
+          schema: { type: boolean }
+        - name: start_date
+          in: query
+          description: Only rentals that start on this day, such as today's check-outs.
+          schema: { $ref: '#/components/schemas/Date' }
+        - name: end_date
+          in: query
+          description: Only rentals due back on this day, such as today's check-ins.
+          schema: { $ref: '#/components/schemas/Date' }
+        - name: on
+          in: query
+          description: |
+            Only rentals that this day is part of. The end date isn't, because the motorcycle is free again then. With
+            `status=reserved` and today's date, these are the motorcycles that can leave today.
+          schema: { $ref: '#/components/schemas/Date' }
+        - name: q
+          in: query
+          description: Part of the reference, the motorcycle's name or plate number, or the client's name.
+          schema: { type: string }
+        - name: motorcycle_id
+          in: query
+          schema: { type: integer }
+        - name: client_id
+          in: query
+          description: Agents and admins only.
+          schema: { type: integer }
+        - name: sort
+          in: query
+          description: A minus sign means latest first.
+          schema:
+            type: string
+            enum: [start_date, -start_date, end_date, -created_at]
+            default: -start_date
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: One page of rentals.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, _links, _meta]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Rental' }
+                  _links: { $ref: '#/components/schemas/PageLinks' }
+                  _meta: { $ref: '#/components/schemas/PageMeta' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+    post:
+      tags: [Rentals]
+      operationId: createRental
+      summary: Book a motorcycle
+      description: |
+        The rental is reserved straight away at the motorcycle's current daily rate. If two people book the same
+        motorcycle and dates at the same moment, one gets the rental and the other gets `motorcycle_unavailable`.
+
+        Send the total that the person saw as `expected_total`. If an admin has changed the rate since then, the answer is
+        `price_changed`, so nobody books at a price they haven't seen.
+      x-roles: [client, agent, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RentalInput' }
+      responses:
+        '201':
+          description: The new rental.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Rental' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+
+  /rentals/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      tags: [Rentals]
+      operationId: getRental
+      summary: Get one rental with its check-out and check-in records
+      description: A client who asks for someone else's rental gets a 404, the same as for one that doesn't exist.
+      x-roles: [client, agent, admin]
+      responses:
+        '200':
+          description: The rental.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Rental' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /rentals/{id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      tags: [Rentals]
+      operationId: cancelRental
+      summary: Cancel a reservation
+      description: Only while the rental is `reserved`. Clients can cancel their own.
+      x-roles: [client, agent, admin]
+      responses:
+        '200':
+          description: The cancelled rental.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Rental' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /rentals/{id}/check-out:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      tags: [Rentals]
+      operationId: checkOutRental
+      summary: Check out, when the motorcycle leaves with the client
+      description: |
+        Moves the rental from `reserved` to `active`. The odometer can't be lower than the motorcycle's last reading.
+
+        Refused with `outside_rental_dates`, `motorcycle_still_out` or `motorcycle_not_in_service` when the motorcycle can't
+        leave now.
+      x-roles: [agent, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HandoverInput' }
+      responses:
+        '200':
+          description: The rental, now active.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Rental' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+
+  /rentals/{id}/check-in:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      tags: [Rentals]
+      operationId: checkInRental
+      summary: Check in, when the motorcycle comes back
+      description: |
+        Moves the rental from `active` to `completed` and fixes the final price. Each late day costs the same daily rate.
+        Coming back early doesn't lower the price. As at check-out, the odometer can't be lower than the last reading.
+      x-roles: [agent, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HandoverInput' }
+      responses:
+        '200':
+          description: The rental, now completed, with its final price.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Rental' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+
+  /clients:
+    get:
+      tags: [Clients]
+      operationId: listClients
+      summary: Search clients
+      x-roles: [agent, admin]
+      parameters:
+        - name: q
+          in: query
+          description: Part of the name, email or phone number.
+          schema: { type: string }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: One page of clients, in name order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, _links, _meta]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Client' }
+                  _links: { $ref: '#/components/schemas/PageLinks' }
+                  _meta: { $ref: '#/components/schemas/PageMeta' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+    post:
+      tags: [Clients]
+      operationId: createClient
+      summary: Add a walk-in client
+      description: Walk-in clients have no password, so they can't sign in online.
+      x-roles: [agent, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ClientInput' }
+      responses:
+        '201':
+          description: The new client.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Client' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+
+  /agents:
+    get:
+      tags: [Agents]
+      operationId: listAgents
+      summary: List agents
+      x-roles: [admin]
+      parameters:
+        - name: q
+          in: query
+          description: Part of the name or email.
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/AccountStatus' }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: One page of agents, in name order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, _links, _meta]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Agent' }
+                  _links: { $ref: '#/components/schemas/PageLinks' }
+                  _meta: { $ref: '#/components/schemas/PageMeta' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+    post:
+      tags: [Agents]
+      operationId: createAgent
+      summary: Add an agent
+      x-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentInput' }
+      responses:
+        '201':
+          description: The new agent.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Agent' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+
+  /agents/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      tags: [Agents]
+      operationId: getAgent
+      summary: Get one agent
+      x-roles: [admin]
+      responses:
+        '200':
+          description: The agent.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Agent' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Agents]
+      operationId: updateAgent
+      summary: Change an agent's details or password
+      description: Send only the fields that change. A new password signs the agent out everywhere.
+      x-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentPatch' }
+      responses:
+        '200':
+          description: The changed agent.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Agent' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+
+  /agents/{id}/deactivate:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      tags: [Agents]
+      operationId: deactivateAgent
+      summary: Deactivate an agent
+      description: Signs the agent out everywhere at once and stops them from signing in. Their past work stays on record.
+      x-roles: [admin]
+      responses:
+        '200':
+          description: The agent, now inactive.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Agent' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /agents/{id}/activate:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      tags: [Agents]
+      operationId: activateAgent
+      summary: Let a deactivated agent sign in again
+      x-roles: [admin]
+      responses:
+        '200':
+          description: The agent, now active.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Agent' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /dashboard/summary:
+    get:
+      tags: [Dashboard]
+      operationId: getDashboardSummary
+      summary: Get today's numbers
+      x-roles: [admin]
+      responses:
+        '200':
+          description: The numbers for today and this month.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DashboardSummary' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /meta:
+    get:
+      tags: [System]
+      operationId: getMeta
+      summary: Get the shop's date, time zone and currency
+      x-roles: [visitor, client, agent, admin]
+      security: []
+      responses:
+        '200':
+          description: The shop's settings.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Meta' }
+
+  /health:
+    get:
+      tags: [System]
+      operationId: getHealth
+      summary: Check that the API and its database are up
+      x-roles: [visitor, client, agent, admin]
+      security: []
+      responses:
+        '200':
+          description: Both are up.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, const: ok }
+        '503':
+          description: The database isn't answering.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer }
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    PerPage:
+      name: per-page
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 50, default: 20 }
+    From:
+      name: from
+      in: query
+      description: First day of the rental. Send it together with `to`.
+      schema: { $ref: '#/components/schemas/Date' }
+    To:
+      name: to
+      in: query
+      description: Day the motorcycle comes back. Must be after `from`.
+      schema: { $ref: '#/components/schemas/Date' }
+
+  responses:
+    BadRequest:
+      description: The request body isn't a JSON object.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: bad_request, message: The request body must be a JSON object. } }
+    Unauthorized:
+      description: The token is missing, wrong or expired (`unauthorized`), or the sign-in failed (`invalid_credentials`).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: unauthorized, message: Please sign in. } }
+    Forbidden:
+      description: This role isn't allowed to do this (`forbidden`), or the account is deactivated (`account_inactive`).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: forbidden, message: You are not allowed to perform this action. } }
+    NotFound:
+      description: It doesn't exist, or this person isn't allowed to see it.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: not_found, message: This rental was not found. } }
+    Conflict:
+      description: A rental rule forbids this. The codes are listed at the top of this page.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: { code: motorcycle_unavailable, message: This motorcycle is already booked for some of these dates. } }
+    ValidationFailed:
+      description: Some fields are missing or wrong.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error:
+              code: validation_failed
+              message: Please check the highlighted fields.
+              fields:
+                end_date: [The return date must be after the start date.]
+
+  schemas:
+    Role:
+      type: string
+      enum: [admin, agent, client]
+    AccountStatus:
+      type: string
+      enum: [active, inactive]
+    MotorcycleStatus:
+      type: string
+      description: What the admin decided. Whether a motorcycle is rented comes from its rentals instead.
+      enum: [in_service, maintenance, retired]
+    MotorcycleCategory:
+      type: string
+      enum: [scooter, naked, sport, cruiser, touring, adventure]
+    RentalStatus:
+      type: string
+      description: |
+        `reserved` becomes `active` at check-out and `completed` at check-in. A `reserved` rental can also become `cancelled`.
+      enum: [reserved, active, completed, cancelled]
+    Date:
+      type: string
+      format: date
+      examples: ['2026-12-24']
+    DateTime:
+      type: string
+      format: date-time
+      examples: ['2026-12-24T01:30:00Z']
+    Money:
+      type: string
+      pattern: '^\d+(\.\d{1,2})?$'
+      examples: ['45.00']
+
+    Meta:
+      type: object
+      required: [today, timezone, currency]
+      properties:
+        today: { $ref: '#/components/schemas/Date' }
+        timezone: { type: string, examples: [Asia/Manila] }
+        currency: { type: string, description: ISO 4217 code., examples: [USD] }
+
+    User:
+      type: object
+      required: [id, role, name, email, phone]
+      properties:
+        id: { type: integer }
+        role: { $ref: '#/components/schemas/Role' }
+        name: { type: string, examples: [Daniel Ong] }
+        email: { type: string, format: email, examples: [daniel@example.com] }
+        phone: { type: string, examples: [+1 555 0110] }
+    Session:
+      type: object
+      required: [token, expires_at, user]
+      properties:
+        token: { type: string }
+        expires_at: { $ref: '#/components/schemas/DateTime' }
+        user: { $ref: '#/components/schemas/User' }
+    LoginInput:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email, examples: [daniel@example.com] }
+        password: { type: string }
+    RegisterInput:
+      type: object
+      required: [name, email, phone, password]
+      properties:
+        name: { type: string, maxLength: 120 }
+        email: { type: string, format: email, maxLength: 190 }
+        phone: { type: string, maxLength: 30 }
+        password: { type: string, minLength: 8, maxLength: 72 }
+
+    Motorcycle:
+      type: object
+      required: [id, brand, model, year, category, engine_cc, daily_rate, odometer_km, status, image_url, description]
+      properties:
+        id: { type: integer }
+        brand: { type: string, examples: [Honda] }
+        model: { type: string, examples: [CB500X] }
+        year: { type: integer, examples: [2022] }
+        category: { $ref: '#/components/schemas/MotorcycleCategory' }
+        engine_cc: { type: integer, examples: [471] }
+        daily_rate: { $ref: '#/components/schemas/Money' }
+        odometer_km: { type: integer, examples: [18560] }
+        status: { $ref: '#/components/schemas/MotorcycleStatus' }
+        image_url: { type: [string, 'null'], examples: [/images/motorcycles/honda-cb500x.webp] }
+        description: { type: [string, 'null'] }
+        plate_number:
+          type: string
+          description: Only sent to agents and admins.
+          examples: [MR-6001]
+        is_out:
+          type: boolean
+          description: True while a client has the motorcycle. Only sent to agents and admins.
+        quote:
+          allOf: [{ $ref: '#/components/schemas/Quote' }]
+          description: Only sent when the request has `from` and `to`.
+    Quote:
+      type: object
+      description: What a rental on the chosen dates costs, and whether the motorcycle is free then.
+      required: [days, total_amount, is_available]
+      properties:
+        days: { type: integer, examples: [4] }
+        total_amount: { $ref: '#/components/schemas/Money' }
+        is_available: { type: boolean, description: False when it is taken on some of these dates or not in service. }
+    MotorcycleDetail:
+      allOf:
+        - $ref: '#/components/schemas/Motorcycle'
+        - type: object
+          required: [booked_ranges]
+          properties:
+            booked_ranges:
+              type: array
+              description: |
+                When the motorcycle is taken, from today on. The `to` day itself is free again. Rentals without a free day
+                in between are one period. An overdue motorcycle also counts as taken today.
+              items:
+                type: object
+                required: [from, to]
+                properties:
+                  from: { $ref: '#/components/schemas/Date' }
+                  to: { $ref: '#/components/schemas/Date' }
+    MotorcyclePatch:
+      type: object
+      properties:
+        plate_number: { type: string, maxLength: 20, description: 'Letters, digits, spaces, dots and hyphens.' }
+        brand: { type: string, maxLength: 60 }
+        model: { type: string, maxLength: 80 }
+        year: { type: integer, minimum: 1950 }
+        category: { $ref: '#/components/schemas/MotorcycleCategory' }
+        engine_cc: { type: integer, minimum: 49, maximum: 3000 }
+        daily_rate:
+          allOf: [{ $ref: '#/components/schemas/Money' }]
+          description: Above zero, with at most seven digits before the point.
+        odometer_km:
+          type: integer
+          minimum: 0
+          description: Follows every check-out and check-in. An admin can correct a wrong reading here, up or down.
+        status: { $ref: '#/components/schemas/MotorcycleStatus' }
+        image_url:
+          type: [string, 'null']
+          maxLength: 255
+          description: A path on this site or an `https://` address.
+          examples: [/images/motorcycles/honda-cb500x.webp]
+        description: { type: [string, 'null'], maxLength: 2000 }
+    MotorcycleInput:
+      description: The same fields as `MotorcyclePatch`, with the main ones required.
+      allOf:
+        - $ref: '#/components/schemas/MotorcyclePatch'
+      required: [plate_number, brand, model, year, category, engine_cc, daily_rate]
+
+    Person:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: integer }
+        name: { type: string, examples: [Marco Reyes] }
+    Handover:
+      type: object
+      description: What was recorded at check-out or check-in.
+      required: [recorded_at, recorded_by, odometer_km, fuel_percent, notes]
+      properties:
+        recorded_at: { $ref: '#/components/schemas/DateTime' }
+        recorded_by: { $ref: '#/components/schemas/Person' }
+        odometer_km: { type: integer, examples: [18560] }
+        fuel_percent: { type: integer, minimum: 0, maximum: 100, examples: [75] }
+        notes: { type: [string, 'null'], examples: [New scratch on the left mirror.] }
+    HandoverInput:
+      type: object
+      required: [odometer_km, fuel_percent]
+      properties:
+        odometer_km: { type: integer, minimum: 0, examples: [18720] }
+        fuel_percent: { type: integer, minimum: 0, maximum: 100, examples: [75] }
+        notes: { type: [string, 'null'], maxLength: 1000 }
+    RentalInput:
+      type: object
+      required: [motorcycle_id, start_date, end_date]
+      properties:
+        motorcycle_id: { type: integer }
+        start_date:
+          allOf: [{ $ref: '#/components/schemas/Date' }]
+          description: Today or later.
+        end_date:
+          allOf: [{ $ref: '#/components/schemas/Date' }]
+          description: The day the motorcycle comes back. At least one day after `start_date` and at most a year from now.
+        client_id:
+          type: integer
+          description: |
+            Who the rental is for. Agents and admins must send it. Clients leave it out, because they can only book for
+            themselves.
+        expected_total:
+          allOf: [{ $ref: '#/components/schemas/Money' }]
+          description: |
+            The total that the person saw, from the motorcycle's `quote`. Without it, the rental is booked whatever it costs.
+    Rental:
+      type: object
+      required:
+        - id
+        - reference
+        - status
+        - is_overdue
+        - start_date
+        - end_date
+        - days
+        - late_days
+        - daily_rate
+        - base_amount
+        - late_amount
+        - total_amount
+        - motorcycle
+        - client
+        - created_by
+        - created_at
+        - cancelled_at
+        - check_out
+        - check_in
+        - allowed_actions
+      properties:
+        id: { type: integer }
+        reference: { type: string, description: Short code people can read out., examples: [R-7K3M9Q] }
+        status: { $ref: '#/components/schemas/RentalStatus' }
+        is_overdue: { type: boolean, description: True when the motorcycle is out and should have come back before today. }
+        start_date: { $ref: '#/components/schemas/Date' }
+        end_date: { $ref: '#/components/schemas/Date' }
+        days: { type: integer, description: Days booked., examples: [4] }
+        late_days:
+          type: integer
+          description: Days past the end date. Counts up while an overdue motorcycle is out, and is fixed at check-in.
+        daily_rate:
+          allOf: [{ $ref: '#/components/schemas/Money' }]
+          description: The motorcycle's rate at the time of booking.
+        base_amount:
+          allOf: [{ $ref: '#/components/schemas/Money' }]
+          description: '`days` × `daily_rate`'
+        late_amount:
+          allOf: [{ $ref: '#/components/schemas/Money' }]
+          description: '`late_days` × `daily_rate`'
+        total_amount:
+          allOf: [{ $ref: '#/components/schemas/Money' }]
+          description: |
+            The final price once the rental is completed. Before that, the price as it stands now. A cancelled rental costs
+            nothing.
+        motorcycle:
+          type: object
+          required: [id, brand, model, plate_number, image_url]
+          properties:
+            id: { type: integer }
+            brand: { type: string, examples: [Honda] }
+            model: { type: string, examples: [CB500X] }
+            plate_number: { type: string, examples: [MR-6001] }
+            image_url: { type: [string, 'null'] }
+        client:
+          type: object
+          required: [id, name, email, phone]
+          properties:
+            id: { type: integer }
+            name: { type: string, examples: [Daniel Ong] }
+            email: { type: string, format: email, examples: [daniel@example.com] }
+            phone: { type: string, examples: [+1 555 0110] }
+        created_by:
+          allOf: [{ $ref: '#/components/schemas/Person' }]
+          description: The client, or the agent or admin who booked for them.
+        created_at: { $ref: '#/components/schemas/DateTime' }
+        cancelled_at:
+          oneOf:
+            - $ref: '#/components/schemas/DateTime'
+            - type: 'null'
+        check_out:
+          description: Null until the motorcycle leaves.
+          oneOf:
+            - $ref: '#/components/schemas/Handover'
+            - type: 'null'
+        check_in:
+          description: Null until the motorcycle comes back.
+          oneOf:
+            - $ref: '#/components/schemas/Handover'
+            - type: 'null'
+        allowed_actions:
+          type: array
+          description: |
+            What the signed-in person can do with this rental right now. The frontend shows buttons from this list, so the
+            rules live only in the API.
+
+            `check_out` depends on the rental, and not on the motorcycle. If the motorcycle is still out with someone else or
+            is in maintenance, the check-out says so with a 409, because staff need to know why the client has to wait.
+          items:
+            type: string
+            enum: [cancel, check_out, check_in]
+
+    Client:
+      type: object
+      required: [id, name, email, phone, can_sign_in, created_at]
+      properties:
+        id: { type: integer }
+        name: { type: string, examples: [Tom Becker] }
+        email: { type: string, format: email, examples: [tom@example.com] }
+        phone: { type: string, examples: [+1 555 0112] }
+        can_sign_in: { type: boolean, description: False for walk-in clients. }
+        created_at: { $ref: '#/components/schemas/DateTime' }
+    ClientInput:
+      type: object
+      required: [name, email, phone]
+      properties:
+        name: { type: string, maxLength: 120 }
+        email: { type: string, format: email, maxLength: 190 }
+        phone: { type: string, maxLength: 30 }
+
+    Agent:
+      type: object
+      required: [id, name, email, phone, status, handover_count, created_at]
+      properties:
+        id: { type: integer }
+        name: { type: string, examples: [Marco Reyes] }
+        email: { type: string, format: email, examples: [marco@example.com] }
+        phone: { type: string, examples: [+1 555 0101] }
+        status: { $ref: '#/components/schemas/AccountStatus' }
+        handover_count: { type: integer, description: How many check-outs and check-ins the agent has recorded. }
+        created_at: { $ref: '#/components/schemas/DateTime' }
+    AgentPatch:
+      type: object
+      properties:
+        name: { type: string, maxLength: 120 }
+        email: { type: string, format: email, maxLength: 190 }
+        phone: { type: string, maxLength: 30 }
+        password: { type: string, minLength: 8, maxLength: 72 }
+    AgentInput:
+      description: The same fields as `AgentPatch`, all required.
+      allOf:
+        - $ref: '#/components/schemas/AgentPatch'
+      required: [name, email, phone, password]
+
+    DashboardSummary:
+      type: object
+      required: [out_now, due_today, overdue, revenue_this_month]
+      properties:
+        out_now: { type: integer, description: Motorcycles that are with clients. }
+        due_today: { type: integer, description: Motorcycles that are out and due back today. }
+        overdue: { type: integer, description: Motorcycles that should have come back before today. }
+        revenue_this_month:
+          allOf: [{ $ref: '#/components/schemas/Money' }]
+          description: The total of rentals checked in this month.
+
+    PageMeta:
+      type: object
+      required: [totalCount, pageCount, currentPage, perPage]
+      properties:
+        totalCount: { type: integer }
+        pageCount: { type: integer }
+        currentPage: { type: integer }
+        perPage: { type: integer }
+    PageLinks:
+      type: object
+      description: |
+        URLs of this page and its neighbours. `prev` and `next` are left out at the ends, and an empty list only has `self`.
+      required: [self]
+      properties:
+        self: { $ref: '#/components/schemas/PageLink' }
+        first: { $ref: '#/components/schemas/PageLink' }
+        last: { $ref: '#/components/schemas/PageLink' }
+        prev: { $ref: '#/components/schemas/PageLink' }
+        next: { $ref: '#/components/schemas/PageLink' }
+    PageLink:
+      type: object
+      required: [href]
+      properties:
+        href: { type: string }
+
+    ErrorCode:
+      type: string
+      enum:
+        - bad_request
+        - unauthorized
+        - invalid_credentials
+        - forbidden
+        - account_inactive
+        - not_found
+        - validation_failed
+        - motorcycle_unavailable
+        - motorcycle_not_in_service
+        - motorcycle_still_out
+        - motorcycle_in_use
+        - price_changed
+        - rental_status_conflict
+        - outside_rental_dates
+        - server_error
+        - service_unavailable
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { $ref: '#/components/schemas/ErrorCode' }
+            message: { type: string, description: A sentence that can be shown to the person. }
+            fields:
+              type: object
+              description: The problems for each field. Only with `validation_failed`.
+              additionalProperties:
+                type: array
+                items: { type: string }

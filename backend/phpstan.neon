@@ -1,0 +1,35 @@
+parameters:
+    level: 5
+    tmpDir: /tmp/phpstan
+
+    paths:
+        - commands
+        - components
+        - controllers
+        - forms
+        - migrations
+        - models
+        - presenters
+        - seeds
+        - services
+        - tests/Api
+        - tests/Parallel
+        - tests/Support
+        - tests/Unit
+
+    excludePaths:
+        analyse:
+            - tests/Support/_generated
+
+    scanDirectories:
+        - tests/Support/_generated
+
+    bootstrapFiles:
+        - tests/_bootstrap.php
+
+    dynamicConstantNames:
+        - YII_DEBUG
+        - YII_ENV
+        - YII_ENV_DEV
+        - YII_ENV_PROD
+        - YII_ENV_TEST

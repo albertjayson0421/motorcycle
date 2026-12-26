@@ -1,0 +1,78 @@
+# docker compose up --build       starts everything
+# docker compose up -d api docs   starts the backend only, for frontend work with `npm run dev`
+
+services:
+  db:
+    image: mysql:8.4
+    command: --default-time-zone=+00:00
+    environment:
+      MYSQL_DATABASE: ${DB_NAME:?Copy .env.example to .env first}
+      MYSQL_USER: ${DB_USER}
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+    volumes:
+      - db-data:/var/lib/mysql
+      - ./docker/mysql:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:${DB_PORT:-3307}:3306"
+    healthcheck:
+      # The address matters: MySQL only answers on TCP once its first-run setup is finished.
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  api:
+    build: ./backend
+    environment:
+      APP_TIMEZONE: ${APP_TIMEZONE:-UTC}
+      APP_CURRENCY: ${APP_CURRENCY:-USD}
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-0}
+      DB_HOST: db
+      DB_NAME: ${DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      YII_DEBUG: ${YII_DEBUG:-0}
+      YII_ENV: ${YII_ENV:-prod}
+      # Lets "Try it out" on the API documentation page reach the API.
+      DOCS_ORIGIN: http://localhost:${DOCS_PORT:-8081}
+    volumes:
+      - ./backend:/app
+      # The tests compare the API with its contract.
+      - ./docs:/docs:ro
+      # Kept in a volume because thousands of small files are slow to read from a Windows folder.
+      - vendor:/app/vendor
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:80"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost/api/v1/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  web:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3000}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+
+  # A readable page for the API contract in docs/api.yaml.
+  docs:
+    image: swaggerapi/swagger-ui:v5.36.0
+    environment:
+      SWAGGER_JSON: /contract/api.yaml
+      # Shows who may use each operation (x-roles).
+      SHOW_EXTENSIONS: "true"
+    volumes:
+      - ./docs:/contract:ro
+    ports:
+      - "127.0.0.1:${DOCS_PORT:-8081}:8080"
+
+volumes:
+  db-data:
+  vendor:

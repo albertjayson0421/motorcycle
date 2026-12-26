@@ -1,0 +1,37 @@
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+auth.json
+
+# The project brief belongs to its author, so it stays out of the repository
+/Dec24.pdf
+/Dec24.docx
+
+# The packed files to hand in
+/hand-in/
+
+# Installed or generated
+/backend/vendor/
+/backend/tests/Support/_generated/
+/backend/tests/Support/output/
+/frontend/node_modules/
+/frontend/dist/
+/frontend/test-results/
+/frontend/playwright-report/
+*.log
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local Claude Code configuration
+.claude/
+CLAUDE.md
+CLAUDE.local.md

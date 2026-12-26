@@ -1,0 +1,57 @@
+{
+    "name": "motorcycle-rental/api",
+    "description": "REST API for the Motorcycle Rental Management System",
+    "type": "project",
+    "license": "proprietary",
+    "require": {
+        "php": ">=8.4",
+        "ext-bcmath": "*",
+        "ext-pdo_mysql": "*",
+        "yiisoft/yii2": "~2.0.56"
+    },
+    "require-dev": {
+        "codeception/codeception": "^5.4",
+        "codeception/module-asserts": "^3.0",
+        "codeception/module-rest": "^3.4",
+        "codeception/module-yii2": "^1.1",
+        "phpstan/phpstan": "^2.1",
+        "yiisoft/yii2-coding-standards": "^3.0"
+    },
+    "replace": {
+        "bower-asset/inputmask": "*",
+        "bower-asset/jquery": "*",
+        "bower-asset/punycode": "*",
+        "bower-asset/yii2-pjax": "*"
+    },
+    "config": {
+        "allow-plugins": {
+            "yiisoft/yii2-composer": true
+        },
+        "platform": {
+            "php": "8.4.0",
+            "ext-bcmath": "8.4.0",
+            "ext-pdo_mysql": "8.4.0"
+        },
+        "sort-packages": true
+    },
+    "scripts": {
+        "test": [
+            "@putenv YII_ENV=test",
+            "@php yii migrate/up --interactive=0",
+            "@php yii seed/clear --interactive=0",
+            "@php vendor/bin/codecept build",
+            "@php vendor/bin/codecept run"
+        ],
+        "lint": [
+            "@php vendor/bin/phpcs",
+            "@php vendor/bin/codecept build",
+            "@php vendor/bin/phpstan analyse --no-progress --memory-limit=512M"
+        ],
+        "lint-fix": "@php vendor/bin/phpcbf"
+    },
+    "scripts-descriptions": {
+        "test": "Runs the backend tests against the test database",
+        "lint": "Checks code style and types",
+        "lint-fix": "Fixes code style where it can"
+    }
+}
